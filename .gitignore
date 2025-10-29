@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+
+# CDK
+cdk.out/
+*.template.json
+
+# OS
+.DS_Store
+
+# Environment
+.env

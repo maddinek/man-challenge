@@ -1,0 +1,177 @@
+stages:
+  - validate
+  - test
+  - synth
+  - deploy
+  - verify
+
+variables:
+  AWS_DEFAULT_REGION: eu-central-1
+  ENVIRONMENT: ${CI_COMMIT_REF_SLUG}
+  STACK_NAME: cce-items-${CI_COMMIT_REF_SLUG}
+  CDK_TOOLKIT_STACK_NAME: man-challenge-toolkit
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+
+cache:
+  paths:
+    - .cache/pip
+    - node_modules/
+
+validate:
+  stage: validate
+  image: python:3.11-alpine
+  script:
+    - python -m py_compile src/handler.py
+    - python -m py_compile app.py
+    - python -m py_compile items_stack.py
+    - echo "Syntax looks good"
+
+test:
+  stage: test
+  image: python:3.11
+  script:
+    - pip install -r test-requirements.txt
+    - pytest tests/ -v
+    - echo "Tests passed"
+
+synth:
+  stage: synth
+  image: python:3.11
+  before_script:
+    - apt-get update && apt-get install -y nodejs npm curl
+    - npm install -g aws-cdk
+    - pip install -r cdk-requirements.txt
+    - pip install awscli
+  script:
+    - cdk --version
+    - cdk synth -c environment=${ENVIRONMENT}
+    - echo "Synthesized template"
+  artifacts:
+    paths:
+      - cdk.out/
+    expire_in: 1 hour
+
+deploy:
+  stage: deploy
+  image: python:3.11
+  dependencies:
+    - synth
+  before_script:
+    - apt-get update && apt-get install -y nodejs npm curl
+    - npm install -g aws-cdk
+    - pip install -r cdk-requirements.txt
+    - pip install awscli
+  script:
+    - |
+      cdk bootstrap aws://${AWS_ACCOUNT_ID}/${AWS_DEFAULT_REGION} \
+        --toolkit-stack-name ${CDK_TOOLKIT_STACK_NAME} \
+        --qualifier manchlg
+
+      cdk deploy ${STACK_NAME} \
+        -c environment=${ENVIRONMENT} \
+        --toolkit-stack-name ${CDK_TOOLKIT_STACK_NAME} \
+        --require-approval never \
+        --outputs-file outputs.json
+
+      cat outputs.json
+      echo "Deployed successfully"
+  artifacts:
+    paths:
+      - outputs.json
+    expire_in: 1 week
+  only:
+    - main
+
+deploy:dev:
+  stage: deploy
+  image: python:3.11
+  dependencies:
+    - synth
+  before_script:
+    - apt-get update && apt-get install -y nodejs npm curl
+    - npm install -g aws-cdk
+    - pip install -r cdk-requirements.txt
+    - pip install awscli
+  script:
+    - |
+      cdk bootstrap aws://${AWS_ACCOUNT_ID}/${AWS_DEFAULT_REGION} \
+        --toolkit-stack-name ${CDK_TOOLKIT_STACK_NAME} \
+        --qualifier manchlg
+
+      cdk deploy ${STACK_NAME} \
+        -c environment=${ENVIRONMENT} \
+        --toolkit-stack-name ${CDK_TOOLKIT_STACK_NAME} \
+        --require-approval never \
+        --outputs-file outputs.json
+
+      echo "Deployed to dev"
+  only:
+    - develop
+
+verify:
+  stage: verify
+  image: alpine:latest
+  dependencies:
+    - deploy
+  script:
+    - apk add --no-cache curl jq
+    - |
+      API=$(cat outputs.json | jq -r '.[].ApiEndpoint')
+
+      echo "Testing API: $API"
+      RESPONSE=$(curl -X POST "${API}items" \
+        -H 'Content-Type: application/json' \
+        -d '{"name":"CI Test","amount":123.45}' \
+        -w "\nHTTP_STATUS:%{http_code}" \
+        -s)
+
+      echo "$RESPONSE"
+      STATUS=$(echo "$RESPONSE" | grep HTTP_STATUS | cut -d: -f2)
+      if [ "$STATUS" = "201" ]; then
+        echo "API test passed"
+      else
+        echo "API test failed (status $STATUS)"
+        exit 1
+      fi
+  only:
+    - main
+
+cleanup:
+  stage: .post
+  image: python:3.11
+  when: manual
+  dependencies:
+    - synth
+  before_script:
+    - apt-get update && apt-get install -y nodejs npm
+    - npm install -g aws-cdk
+    - pip install -r cdk-requirements.txt
+    - pip install awscli
+  script:
+    - |
+      echo "Destroying stacks"
+
+      cdk destroy ${STACK_NAME} \
+        -c environment=${ENVIRONMENT} \
+        --toolkit-stack-name ${CDK_TOOLKIT_STACK_NAME} \
+        --force || echo "Stack may not exist"
+
+      BUCKET_NAME="cdk-manchlg-assets-${AWS_ACCOUNT_ID}-${AWS_DEFAULT_REGION}"
+
+      if aws s3 ls "s3://${BUCKET_NAME}" 2>/dev/null; then
+        echo "Emptying bootstrap bucket"
+        aws s3 rm "s3://${BUCKET_NAME}" --recursive || true
+        echo "Done"
+      fi
+
+      echo "Deleting bootstrap stack"
+      aws cloudformation delete-stack \
+        --stack-name ${CDK_TOOLKIT_STACK_NAME} \
+        --region ${AWS_DEFAULT_REGION}
+
+      echo "Waiting for deletion"
+      aws cloudformation wait stack-delete-complete \
+        --stack-name ${CDK_TOOLKIT_STACK_NAME} \
+        --region ${AWS_DEFAULT_REGION} || echo "Stack may not exist"
+
+      echo "Cleanup complete"
